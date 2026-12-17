@@ -114,9 +114,20 @@ teardown() {
   run ddev exec -s agents-sync bash -c 'echo brief | AI_DELEGATE_ENV=/agents-claude/delegation.env /agents-claude/bin/ai-delegate --role review'
   assert_failure 3
 
+  # Codex gets its own translated set: AGENTS.md with the rules, TOML agent
+  # roles, and a git hook that blocks with exit 2 and the reason on stderr.
+  run ddev exec -s agents-sync grep -q '<!-- rule: git-workflow -->' /agents-codex/AGENTS.md
+  assert_success
+  run ddev exec -s agents-sync bash -c 'ls /agents-codex/agents/*.toml | wc -l'
+  refute_output "0"
+  run ddev exec -s agents-sync grep -q '^developer_instructions = ' /agents-codex/agents/code-review.toml
+  assert_success
+  run ddev exec -s agents-sync bash -c 'jq -r ".hooks.PreToolUse[0].hooks[0].command" /agents-codex/hooks.generated.json > /tmp/h.sh && printf "%s" "{\"tool_input\":{\"command\":\"git tag v1\"}}" | bash /tmp/h.sh'
+  assert_failure 2
+
   # An unknown harness falls back to self instead of sending work anywhere.
-  run ddev exec -s agents-sync bash -c 'AI_DELEGATE_HARNESS=codexx /usr/local/bin/sync.sh'
-  assert_output --partial "is not self, opencode or claude"
+  run ddev exec -s agents-sync bash -c 'AI_DELEGATE_HARNESS=bogus /usr/local/bin/sync.sh'
+  assert_output --partial "is not self, opencode, claude or codex"
   run ddev exec -s agents-sync grep -x 'AI_DELEGATE_HARNESS=self' /agents-opencode/delegation.env
   assert_success
 }

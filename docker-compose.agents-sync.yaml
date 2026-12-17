@@ -1,5 +1,5 @@
 #ddev-generated
-# Agents Sync — Syncs AI agent repos, generates configs for OpenCode and Claude Code
+# Agents Sync — Syncs AI agent repos, generates configs for OpenCode, Claude Code and Codex
 # Install: ddev add-on get trebormc/ddev-agents-sync
 
 services:
@@ -21,6 +21,7 @@ services:
     volumes:
       - agents-opencode-data:/agents-opencode
       - agents-claude-data:/agents-claude
+      - agents-codex-data:/agents-codex
       - ddev-global-cache:/mnt/ddev-global-cache
       # Model config cascade (variable-level, see sync.sh load_env):
       #   repo default < host shared (all projects) < project override
@@ -52,6 +53,9 @@ volumes:
     name: ddev-${DDEV_SITENAME}-agents-opencode
   agents-claude-data:
     name: ddev-${DDEV_SITENAME}-agents-claude
+  # Read by ddev-codex when installed; small and unused otherwise.
+  agents-codex-data:
+    name: ddev-${DDEV_SITENAME}-agents-codex
   ddev-global-cache:
     external: true
 

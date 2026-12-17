@@ -26,14 +26,15 @@ RUN groupadd --gid ${USER_GID} sync 2>/dev/null || true \
 # because Docker cannot mount a subpath that does not exist in the volume.
 RUN mkdir -p /agents-opencode/agents /agents-opencode/rules /agents-opencode/skills \
     /agents-claude/agents /agents-claude/rules /agents-claude/skills \
+    /agents-codex/agents /agents-codex/skills \
     /tmp/agent-repos /tmp/agents-merged \
     && touch /agents-opencode/CLAUDE.md /agents-claude/CLAUDE.md \
-    && chown -R ${USER_UID}:${USER_GID} /agents-opencode /agents-claude /tmp/agent-repos /tmp/agents-merged
+    && chown -R ${USER_UID}:${USER_GID} /agents-opencode /agents-claude /agents-codex /tmp/agent-repos /tmp/agents-merged
 
 # Copy sync script
 COPY agents-sync-build/sync.sh /usr/local/bin/sync.sh
 # ai-delegate is not run here: sync.sh copies it into both data volumes
-# (/agents-data/bin/ in the claude-code and opencode containers).
+# (/agents-data/bin/ in the claude-code, opencode and codex containers).
 COPY agents-sync-build/ai-delegate /usr/local/bin/ai-delegate
 RUN chmod +x /usr/local/bin/sync.sh /usr/local/bin/ai-delegate
 

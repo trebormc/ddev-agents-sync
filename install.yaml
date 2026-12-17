@@ -67,8 +67,17 @@ post_install_actions:
     #CC_MODEL_APPLIER=haiku
     #CC_MODEL_VISION=sonnet
     #
+    # --- Codex models (OpenAI model ids; only with the ddev-codex add-on) ---
+    #CX_MODEL_MAIN=gpt-6.2-sol
+    #CX_MODEL_GENIUS=gpt-6.3-astra
+    #CX_MODEL_SMART=gpt-6.3-astra
+    #CX_MODEL_NORMAL=gpt-6.2-sol
+    #CX_MODEL_CHEAP=gpt-6-luna
+    #CX_MODEL_APPLIER=gpt-6-luna
+    #CX_MODEL_VISION=gpt-6.1-terra   # MUST accept image input
+    #
     # --- Cross-harness delegation (default: self — each harness uses its own subagents) ---
-    # Which harness (self, opencode, claude) and model tier serve each role of
+    # Which harness (self, opencode, claude, codex) and model tier serve each role of
     # the ai-delegate command. Example: a Claude Code orchestrator that sends
     # routine work to cheap OpenCode models and asks a fresh session for review.
     #AI_DELEGATE_HARNESS=opencode   # explore, summarise, implement a written plan
@@ -79,7 +88,7 @@ post_install_actions:
     #AI_VISUAL_TIER=VISION
     #
     # --- Git access flags (per-tool; default: empty — user commits manually) ---
-    # Each flag is a comma-separated list of tools (opencode, claude) the
+    # Each flag is a comma-separated list of tools (opencode, claude, codex) the
     # capability is granted to; empty = no tool. Force-push and remote-branch
     # deletion are ALWAYS blocked, whatever these say.
     #   GIT_ALLOW_COMMIT      git add, git commit

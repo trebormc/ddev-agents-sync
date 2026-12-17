@@ -16,7 +16,7 @@
 #                                            implement a written plan
 #   AI_REVIEW_HARNESS   / AI_REVIEW_TIER     independent review, read-only
 #   AI_VISUAL_HARNESS   / AI_VISUAL_TIER     visual / design review, read-only
-# Harness values: self | opencode | claude. "self" means "do not delegate
+# Harness values: self | opencode | claude | codex. "self" means "do not delegate
 # across harnesses: use your own subagents" and makes this script exit 3.
 #
 # Usage:
@@ -78,15 +78,19 @@ TIER=$(printf '%s' "$TIER" | tr '[:lower:]' '[:upper:]')
 
 case "$HARNESS" in
   self) die 3 "role '$ROLE' is set to self: use your own subagent for it" ;;
-  opencode|claude) ;;
-  *) die 2 "unknown harness '$HARNESS' (self, opencode, claude)" ;;
+  opencode|claude|codex) ;;
+  *) die 2 "unknown harness '$HARNESS' (self, opencode, claude, codex)" ;;
 esac
 case "$TIER" in
   GENIUS|SMART|NORMAL|CHEAP|APPLIER|VISION) ;;
   *) die 2 "unknown tier '$TIER' (GENIUS, SMART, NORMAL, CHEAP, APPLIER, VISION)" ;;
 esac
 
-if [ "$HARNESS" = "opencode" ]; then model_var="OC_MODEL_$TIER"; else model_var="CC_MODEL_$TIER"; fi
+case "$HARNESS" in
+  opencode) model_var="OC_MODEL_$TIER" ;;
+  claude)   model_var="CC_MODEL_$TIER" ;;
+  codex)    model_var="CX_MODEL_$TIER" ;;
+esac
 MODEL="${!model_var:-}"
 
 if [ -n "$BRIEF_FILE" ]; then
@@ -128,7 +132,9 @@ LOG="$LOG_DIR/$(date +%Y%m%d-%H%M%S)-$ROLE-$HARNESS-$$.log"
 # Inside the target container: OpenCode 2 needs --auto (approve what the config
 # does not deny) and --standalone (own server, clean exit); Claude Code runs
 # headless with its user-level settings, so the git-policy hook still applies
-# (never --bare). Review and visual roles take Claude's edit tools away.
+# (never --bare). Review and visual roles take Claude's edit tools away. Codex
+# runs `codex exec`; its git-policy hook lives in the system layer and runs
+# headless too.
 q_model=$(printf '%q' "$MODEL")
 case "$HARNESS" in
   opencode)
@@ -138,6 +144,12 @@ case "$HARNESS" in
     target_host="claude-code"
     cmd="claude -p${MODEL:+ --model $q_model} --permission-mode bypassPermissions"
     [ "$ROLE" != "delegate" ] && cmd="$cmd --disallowedTools Edit,Write,NotebookEdit" ;;
+  codex)
+    # The container is the sandbox (Codex's bubblewrap sandbox cannot run in
+    # it), so read-only roles rely on the prompt, as on OpenCode. "-" reads
+    # the prompt from stdin.
+    target_host="codex"
+    cmd="codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check${MODEL:+ --model $q_model} -" ;;
 esac
 cmd="AI_DELEGATE_DEPTH=1 $cmd"
 

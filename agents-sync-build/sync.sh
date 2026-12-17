@@ -10,6 +10,8 @@
 # Then generates tool-specific agent directories:
 #   /agents-opencode  — agents with OpenCode model names (provider/model-id)
 #   /agents-claude    — agents with Claude Code model names (native aliases)
+#   /agents-codex     — Codex: AGENTS.md (orchestrator + rules), agents as
+#                       TOML roles, skills, git-policy hooks, default model
 #
 # Model tokens in .claude/agents/*.md frontmatter (${MODEL_GENIUS},
 # ${MODEL_SMART}, ${MODEL_NORMAL}, ${MODEL_CHEAP}, ${MODEL_APPLIER},
@@ -36,6 +38,7 @@ MERGED_DIR="/tmp/agents-merged"
 REPOS_DIR="/tmp/agent-repos"
 OPENCODE_DIR="/agents-opencode"
 CLAUDE_DIR="/agents-claude"
+CODEX_DIR="/agents-codex"
 DEFAULT_REPO="https://github.com/trebormc/drupal-ai-agents.git"
 REPOS="${AGENTS_REPOS:-$DEFAULT_REPO}"
 AUTO_UPDATE="${AGENTS_AUTO_UPDATE:-true}"
@@ -158,12 +161,24 @@ load_env() {
   export OC_MODEL_GENIUS OC_MODEL_VISION OC_MODEL_MAIN \
     CC_MODEL_GENIUS CC_MODEL_VISION CC_MODEL_MAIN
 
+  # Codex (CX_*) came later still: an agents repo or override file without
+  # them leaves the model empty, and Codex then uses its own default model.
+  : "${CX_MODEL_SMART:=}"
+  : "${CX_MODEL_NORMAL:=}"
+  : "${CX_MODEL_CHEAP:=}"
+  : "${CX_MODEL_APPLIER:=$CX_MODEL_CHEAP}"
+  : "${CX_MODEL_GENIUS:=$CX_MODEL_SMART}"
+  : "${CX_MODEL_VISION:=$CX_MODEL_NORMAL}"
+  : "${CX_MODEL_MAIN:=$CX_MODEL_NORMAL}"
+  export CX_MODEL_GENIUS CX_MODEL_SMART CX_MODEL_NORMAL CX_MODEL_CHEAP \
+    CX_MODEL_APPLIER CX_MODEL_VISION CX_MODEL_MAIN
+
   log "Model config loaded from: $loaded"
 }
 
 # Per-tool git-access policy. Two cascade flags — GIT_ALLOW_COMMIT and
 # GIT_ALLOW_OPERATIONS — each hold a COMMA-SEPARATED LIST of the AI tools the
-# capability is granted to. Valid tool ids: "opencode", "claude". An empty
+# capability is granted to. Valid tool ids: "opencode", "claude", "codex". An empty
 # value grants the capability to no tool (the safe default). The flags are
 # loaded by load_env like any other .env.agents variable, so they follow the
 # same repo < host < project cascade.
@@ -193,8 +208,8 @@ warn_unknown_git_tools() {
   set -f  # no pathname expansion of list items
   for item in $(echo "$list" | tr -d '[:space:]'); do
     case "$item" in
-      opencode|claude|'') ;;
-      *) log "WARNING: $flag_name contains unknown tool id '$item' (valid: opencode, claude) — it grants nothing" ;;
+      opencode|claude|codex|'') ;;
+      *) log "WARNING: $flag_name contains unknown tool id '$item' (valid: opencode, claude, codex) — it grants nothing" ;;
     esac
   done
   set +f
@@ -204,6 +219,7 @@ warn_unknown_git_tools() {
 # use. Called once after load_env.
 #   OC_GIT_ALLOW_COMMIT / OC_GIT_ALLOW_OPERATIONS  -> OpenCode
 #   CC_GIT_ALLOW_COMMIT / CC_GIT_ALLOW_OPERATIONS  -> Claude Code
+#   CX_GIT_ALLOW_COMMIT / CX_GIT_ALLOW_OPERATIONS  -> Codex
 resolve_git_flags() {
   : "${GIT_ALLOW_COMMIT:=}"
   : "${GIT_ALLOW_OPERATIONS:=}"
@@ -215,11 +231,14 @@ resolve_git_flags() {
   git_tool_allowed opencode "$GIT_ALLOW_OPERATIONS" && OC_GIT_ALLOW_OPERATIONS=true || OC_GIT_ALLOW_OPERATIONS=false
   git_tool_allowed claude   "$GIT_ALLOW_COMMIT"     && CC_GIT_ALLOW_COMMIT=true     || CC_GIT_ALLOW_COMMIT=false
   git_tool_allowed claude   "$GIT_ALLOW_OPERATIONS" && CC_GIT_ALLOW_OPERATIONS=true || CC_GIT_ALLOW_OPERATIONS=false
+  git_tool_allowed codex    "$GIT_ALLOW_COMMIT"     && CX_GIT_ALLOW_COMMIT=true     || CX_GIT_ALLOW_COMMIT=false
+  git_tool_allowed codex    "$GIT_ALLOW_OPERATIONS" && CX_GIT_ALLOW_OPERATIONS=true || CX_GIT_ALLOW_OPERATIONS=false
 
   export OC_GIT_ALLOW_COMMIT OC_GIT_ALLOW_OPERATIONS \
-    CC_GIT_ALLOW_COMMIT CC_GIT_ALLOW_OPERATIONS
+    CC_GIT_ALLOW_COMMIT CC_GIT_ALLOW_OPERATIONS \
+    CX_GIT_ALLOW_COMMIT CX_GIT_ALLOW_OPERATIONS
 
-  log "Git flags: commit=[${GIT_ALLOW_COMMIT:-<none>}] operations=[${GIT_ALLOW_OPERATIONS:-<none>}] -> opencode(commit=$OC_GIT_ALLOW_COMMIT,ops=$OC_GIT_ALLOW_OPERATIONS) claude(commit=$CC_GIT_ALLOW_COMMIT,ops=$CC_GIT_ALLOW_OPERATIONS) (force-push always blocked)"
+  log "Git flags: commit=[${GIT_ALLOW_COMMIT:-<none>}] operations=[${GIT_ALLOW_OPERATIONS:-<none>}] -> opencode(commit=$OC_GIT_ALLOW_COMMIT,ops=$OC_GIT_ALLOW_OPERATIONS) claude(commit=$CC_GIT_ALLOW_COMMIT,ops=$CC_GIT_ALLOW_OPERATIONS) codex(commit=$CX_GIT_ALLOW_COMMIT,ops=$CX_GIT_ALLOW_OPERATIONS) (force-push always blocked)"
 }
 
 # Build the git-access prompt text + opencode.json permission tokens for ONE
@@ -271,11 +290,11 @@ Read-only git is always allowed: \`git status\`, \`git diff\`, \`git log\`, \`gi
 # with a safe (block-all) default before the real flags are known. The optional
 # 4th argument sets the default (orchestrator) model — empty omits the key so
 # the CLI default applies.
-write_claude_settings() {
+# case(1) pattern list (joined with |) of the git commands a tool may not run,
+# from its two resolved flags. Shared by the Claude Code and Codex hooks.
+git_block_case_patterns() {
   local allow_commit="$1"
   local allow_operations="$2"
-  local dest="$3"
-  local model="${4:-}"
 
   # case(1) patterns matched against the full command line. Force-push and
   # remote-branch deletion are matched with the flag in ANY position after
@@ -296,8 +315,17 @@ write_claude_settings() {
     )
   fi
 
+  (IFS='|'; echo "${patterns[*]}")
+}
+
+write_claude_settings() {
+  local allow_commit="$1"
+  local allow_operations="$2"
+  local dest="$3"
+  local model="${4:-}"
+
   local case_patterns
-  case_patterns=$(IFS='|'; echo "${patterns[*]}")
+  case_patterns=$(git_block_case_patterns "$allow_commit" "$allow_operations")
 
   local reason="This git command is blocked. Add 'claude' to GIT_ALLOW_COMMIT and/or GIT_ALLOW_OPERATIONS in .env.agents to allow it. Force-push and remote-branch deletion are never allowed."
 
@@ -489,11 +517,159 @@ copy_opencode_configs() {
   done
 }
 
+# Codex git-policy hook, in Codex's hooks.json format. Same patterns as the
+# Claude Code hook, but Codex blocks a PreToolUse only on exit code 2 WITH the
+# reason on stderr (a JSON answer on stdout plus exit 2 counts as a failed
+# hook, which does not block). The codex entrypoint installs the file in the
+# system layer (/etc/codex/hooks.json), where hooks run without a trust prompt.
+write_codex_hooks() {
+  local allow_commit="$1"
+  local allow_operations="$2"
+  local dest="$3"
+
+  local case_patterns
+  case_patterns=$(git_block_case_patterns "$allow_commit" "$allow_operations")
+
+  local reason="This git command is blocked. Add codex to GIT_ALLOW_COMMIT and/or GIT_ALLOW_OPERATIONS in .env.agents to allow it. Force-push and remote-branch deletion are never allowed."
+  local hook_cmd="cmd=\$(jq -r '.tool_input.command // empty'); case \"\$cmd\" in ${case_patterns}) printf '%s\\n' '${reason}' >&2; exit 2;; esac"
+
+  jq -n --arg cmd "$hook_cmd" '{
+    hooks: {
+      PreToolUse: [
+        { matcher: "Bash", hooks: [ { type: "command", command: $cmd, timeout: 5 } ] }
+      ]
+    }
+  }' > "$dest"
+}
+
+# Print the description of an agent .md (frontmatter `description:`, inline or
+# as a YAML block scalar >, >-, |, |-) as one line of plain text.
+agent_description() {
+  awk '
+    NR == 1 && $0 == "---" { fm = 1; next }
+    fm && $0 == "---" { exit }
+    !fm { exit }
+    inblock {
+      if ($0 ~ /^[ \t]/ || $0 == "") { sub(/^[ \t]+/, ""); if ($0 != "") out = out (out == "" ? "" : " ") $0; next }
+      exit
+    }
+    /^description:/ {
+      v = $0; sub(/^description:[ \t]*/, "", v)
+      if (v ~ /^[>|][-+]?[ \t]*$/ || v == "") { inblock = 1; next }
+      gsub(/^["\047]|["\047]$/, "", v); out = v; exit
+    }
+    END { print out }
+  ' "$1"
+}
+
+# Print the body of an agent .md: everything after the frontmatter.
+agent_body() {
+  awk 'NR == 1 && $0 == "---" { fm = 1; next } fm && $0 == "---" { fm = 0; body = 1; next } body' "$1"
+}
+
+# Convert one agent .md (model tokens already substituted) into a Codex agent
+# role file. Codex rejects unknown keys in these files, so only name,
+# description, model and developer_instructions are written; tool lists and
+# OpenCode/Claude Code permission blocks have no Codex equivalent (sandbox and
+# approvals are inherited from the parent session). JSON strings are valid
+# TOML basic strings, so jq does the escaping.
+agent_md_to_codex_toml() {
+  local src="$1" dest="$2" name="$3"
+  local description model
+  description=$(agent_description "$src")
+  model=$(awk 'NR == 1 && $0 == "---" { fm = 1; next } fm && $0 == "---" { exit } fm && /^model:/ { sub(/^model:[ \t]*/, ""); gsub(/["\047]/, ""); print; exit }' "$src")
+  {
+    printf 'name = %s\n' "$(jq -n --arg v "$name" '$v')"
+    printf 'description = %s\n' "$(jq -n --arg v "$description" '$v')"
+    [ -n "$model" ] && printf 'model = %s\n' "$(jq -n --arg v "$model" '$v')"
+    printf 'developer_instructions = %s\n' "$(agent_body "$src" | jq -Rs .)"
+  } > "$dest"
+}
+
+# Generate the Codex volume:
+#   AGENTS.md               the orchestrator (CLAUDE.md) followed by every rule:
+#                           Codex has no directory for prose rules (its own
+#                           "rules" are command-policy files), so the rules are
+#                           appended, the way OpenCode loads them all.
+#   agents/<name>.toml      one Codex agent role per agent
+#   skills/                 copied as is (SKILL.md is the same format)
+#   hooks.generated.json    git-policy hook
+#   config.generated.toml   top-level keys only: the default model (CX_MODEL_MAIN)
+generate_codex() {
+  local target_dir="$CODEX_DIR"
+  mkdir -p "$target_dir/agents" "$target_dir/skills"
+
+  [ -d "$MERGED_DIR/skills" ] && cp -r "$MERGED_DIR/skills"/* "$target_dir/skills/" 2>/dev/null || true
+
+  local agents_md="$target_dir/AGENTS.md.tmp" rsrc
+  {
+    [ -f "$MERGED_DIR/CLAUDE.md" ] && cat "$MERGED_DIR/CLAUDE.md"
+    if compgen -G "$MERGED_DIR/rules/*.md" >/dev/null; then
+      printf '\n\n# Rules\n\nThe rules below are always in force. Where a rule names a tool by another\nharness'"'"'s name (Read, Grep, Agent, subagent), use the Codex equivalent.\n'
+      for rsrc in "$MERGED_DIR"/rules/*.md; do
+        printf '\n\n<!-- rule: %s -->\n\n' "$(basename "$rsrc" .md)"
+        # Strip the frontmatter (Claude Code path scoping); keep the text.
+        awk 'NR == 1 && $0 == "---" { fm = 1; next } fm && $0 == "---" { fm = 0; next } !fm' "$rsrc" \
+          | envsubst '${GIT_POLICY}'
+      done
+    fi
+  } > "$agents_md"
+  mv "$agents_md" "$target_dir/AGENTS.md"
+
+  export MODEL_GENIUS="$CX_MODEL_GENIUS" MODEL_SMART="$CX_MODEL_SMART" \
+    MODEL_NORMAL="$CX_MODEL_NORMAL" MODEL_CHEAP="$CX_MODEL_CHEAP" \
+    MODEL_APPLIER="$CX_MODEL_APPLIER" MODEL_VISION="$CX_MODEL_VISION" \
+    MODEL_MAIN="$CX_MODEL_MAIN"
+
+  local count=0 src name tmp
+  tmp=$(mktemp)
+  for src in "$MERGED_DIR"/agents/*.md; do
+    [ -f "$src" ] || continue
+    name=$(basename "$src" .md)
+    envsubst '${MODEL_GENIUS},${MODEL_SMART},${MODEL_NORMAL},${MODEL_CHEAP},${MODEL_APPLIER},${MODEL_VISION},${MODEL_MAIN}' \
+      < "$src" > "$tmp"
+    agent_md_to_codex_toml "$tmp" "$target_dir/agents/$name.toml" "$name"
+    count=$((count + 1))
+  done
+  rm -f "$tmp"
+
+  # Prune what no repo provides any more (agents are .toml here, .md upstream).
+  if [ "$MERGE_COMPLETE" = "true" ]; then
+    local entry relative
+    for entry in "$target_dir"/agents/*.toml; do
+      [ -f "$entry" ] || continue
+      if [ ! -f "$MERGED_DIR/agents/$(basename "$entry" .toml).md" ]; then
+        rm -f "$entry"
+        log "Removed agents/$(basename "$entry") from $target_dir"
+      fi
+    done
+    while IFS= read -r -d '' entry; do
+      relative="${entry#"$target_dir/skills/"}"
+      if [ ! -e "$MERGED_DIR/skills/$relative" ] && [ ! -L "$MERGED_DIR/skills/$relative" ]; then
+        rm -rf "$entry"
+        log "Removed skills/$relative from $target_dir"
+      fi
+    done < <(find "$target_dir/skills" -mindepth 1 -depth -print0)
+  fi
+
+  write_codex_hooks "$CX_GIT_ALLOW_COMMIT" "$CX_GIT_ALLOW_OPERATIONS" "$target_dir/hooks.generated.json"
+
+  if [ -n "$CX_MODEL_MAIN" ]; then
+    printf '# From CX_MODEL_MAIN in .env.agents (agents-sync).\nmodel = %s\n' "$(jq -n --arg v "$CX_MODEL_MAIN" '$v')" \
+      > "$target_dir/config.generated.toml"
+  else
+    printf '# CX_MODEL_MAIN is not set in .env.agents: Codex uses its default model.\n' \
+      > "$target_dir/config.generated.toml"
+  fi
+
+  log "Generated $count agents for codex"
+}
+
 # Cross-harness delegation. Each role names the harness (self, opencode,
-# claude) and the model tier that serves it; ai-delegate reads the result
-# from /agents-data/delegation.env in the claude-code and opencode containers.
-# Both model tables go in, because the orchestrator in one harness may hand
-# work to the other. Unknown harness values fall back to "self" (no
+# claude, codex) and the model tier that serves it; ai-delegate reads the result
+# from /agents-data/delegation.env in the claude-code, opencode and codex
+# containers. Every model table goes in, because the orchestrator in one
+# harness may hand work to another. Unknown harness values fall back to "self" (no
 # cross-harness delegation), so a typo never sends work somewhere unexpected.
 write_delegation() {
   local role var tier_var value
@@ -501,8 +677,8 @@ write_delegation() {
     var="AI_${role}_HARNESS"
     value=$(printf '%s' "${!var:-self}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
     case "$value" in
-      self|opencode|claude) ;;
-      *) log "WARNING: $var='$value' is not self, opencode or claude — using self"; value=self ;;
+      self|opencode|claude|codex) ;;
+      *) log "WARNING: $var='$value' is not self, opencode, claude or codex — using self"; value=self ;;
     esac
     printf -v "$var" '%s' "$value"
   done
@@ -511,7 +687,7 @@ write_delegation() {
   : "${AI_VISUAL_TIER:=VISION}"
 
   local dir
-  for dir in "$OPENCODE_DIR" "$CLAUDE_DIR"; do
+  for dir in "$OPENCODE_DIR" "$CLAUDE_DIR" "$CODEX_DIR"; do
     {
       echo "# Generated by agents-sync from .env.agents — do not edit."
       for var in AI_DELEGATE_HARNESS AI_DELEGATE_TIER AI_REVIEW_HARNESS AI_REVIEW_TIER \
@@ -521,6 +697,7 @@ write_delegation() {
       for tier_var in GENIUS SMART NORMAL CHEAP APPLIER VISION; do
         var="OC_MODEL_$tier_var"; printf '%s=%q\n' "$var" "${!var:-}"
         var="CC_MODEL_$tier_var"; printf '%s=%q\n' "$var" "${!var:-}"
+        var="CX_MODEL_$tier_var"; printf '%s=%q\n' "$var" "${!var:-}"
       done
     } > "$dir/delegation.env"
     mkdir -p "$dir/bin"
@@ -538,7 +715,8 @@ main() {
   # The healthcheck gates on CLAUDE.md, so this must complete before anything else.
   mkdir -p "$REPOS_DIR" \
     "$OPENCODE_DIR/agents" "$OPENCODE_DIR/rules" "$OPENCODE_DIR/skills" \
-    "$CLAUDE_DIR/agents" "$CLAUDE_DIR/rules" "$CLAUDE_DIR/skills"
+    "$CLAUDE_DIR/agents" "$CLAUDE_DIR/rules" "$CLAUDE_DIR/skills" \
+    "$CODEX_DIR/agents" "$CODEX_DIR/skills"
   [ -f "$OPENCODE_DIR/CLAUDE.md" ] || touch "$OPENCODE_DIR/CLAUDE.md"
   [ -f "$CLAUDE_DIR/CLAUDE.md" ] || touch "$CLAUDE_DIR/CLAUDE.md"
 
@@ -546,6 +724,7 @@ main() {
   # that if the claude-code container starts mid-sync it never sees an unguarded
   # config. Overwritten below with the flag-derived version once flags are known.
   write_claude_settings false false "$CLAUDE_DIR/settings.generated.json"
+  write_codex_hooks false false "$CODEX_DIR/hooks.generated.json"
 
   # Sync each repo
   local index=0
@@ -588,6 +767,10 @@ main() {
     "$CC_MODEL_APPLIER" "$CC_MODEL_VISION" "$CC_MODEL_MAIN" \
     "claude"
 
+  # Generate for Codex (CX_* model values), with Codex's own git flags.
+  build_git_policy "$CX_GIT_ALLOW_COMMIT" "$CX_GIT_ALLOW_OPERATIONS"
+  generate_codex
+
   write_delegation
 
   local oc_count
@@ -597,7 +780,10 @@ main() {
   local skills_count
   skills_count=$(ls -d "$OPENCODE_DIR"/skills/*/ 2>/dev/null | wc -l)
 
-  log "Done — OpenCode: $oc_count agents, Claude: $cc_count agents, $skills_count skills"
+  local cx_count
+  cx_count=$(ls "$CODEX_DIR"/agents/*.toml 2>/dev/null | wc -l)
+
+  log "Done — OpenCode: $oc_count agents, Claude: $cc_count agents, Codex: $cx_count agents, $skills_count skills"
 }
 
 main
