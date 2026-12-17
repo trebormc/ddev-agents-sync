@@ -32,7 +32,10 @@ RUN mkdir -p /agents-opencode/agents /agents-opencode/rules /agents-opencode/ski
 
 # Copy sync script
 COPY agents-sync-build/sync.sh /usr/local/bin/sync.sh
-RUN chmod +x /usr/local/bin/sync.sh
+# ai-delegate is not run here: sync.sh copies it into both data volumes
+# (/agents-data/bin/ in the claude-code and opencode containers).
+COPY agents-sync-build/ai-delegate /usr/local/bin/ai-delegate
+RUN chmod +x /usr/local/bin/sync.sh /usr/local/bin/ai-delegate
 
 USER sync
 WORKDIR /agents-opencode

@@ -1,0 +1,177 @@
+#!/bin/bash
+#ddev-generated
+
+# =============================================================================
+# ai-delegate — hand one task to the preferred AI harness, return a short report
+# =============================================================================
+#
+# The orchestrator (the AI session the user is talking to) runs this to send a
+# well-specified task to another harness, or to a fresh session of its own
+# harness, with an EMPTY context. Only the final report comes back, so the
+# orchestrator's context stays small; the full transcript goes to a log file.
+#
+# Which harness and model tier serve each role is set in .env.agents and
+# written by agents-sync to /agents-data/delegation.env:
+#   AI_DELEGATE_HARNESS / AI_DELEGATE_TIER   routine work: explore, summarise,
+#                                            implement a written plan
+#   AI_REVIEW_HARNESS   / AI_REVIEW_TIER     independent review, read-only
+#   AI_VISUAL_HARNESS   / AI_VISUAL_TIER     visual / design review, read-only
+# Harness values: self | opencode | claude. "self" means "do not delegate
+# across harnesses: use your own subagents" and makes this script exit 3.
+#
+# Usage:
+#   ai-delegate --role delegate|review|visual [--brief FILE] [--harness H]
+#               [--tier T] [--timeout SECONDS] [--max-lines N]
+#   The brief is read from --brief or from stdin.
+#
+# Exit codes: 0 ok, 1 harness failed or timed out, 2 usage error,
+#             3 role set to self (use your own subagent), 4 nested delegation,
+#             5 target harness unreachable.
+# =============================================================================
+
+set -uo pipefail
+
+ENV_FILE="${AI_DELEGATE_ENV:-/agents-data/delegation.env}"
+LOG_DIR="${AI_DELEGATE_LOG_DIR:-/tmp/ai-delegate}"
+
+ROLE="delegate"
+BRIEF_FILE=""
+HARNESS=""
+TIER=""
+TIMEOUT="${AI_DELEGATE_TIMEOUT:-1800}"
+MAX_LINES="${AI_DELEGATE_MAX_LINES:-80}"
+
+die() { echo "ai-delegate: $2" >&2; exit "$1"; }
+
+usage() {
+  sed -n '/^# Usage:/,/^# Exit codes/p' "$0" | sed 's/^# \{0,1\}//' >&2
+  exit 2
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --role) ROLE="${2:-}"; shift 2 ;;
+    --brief) BRIEF_FILE="${2:-}"; shift 2 ;;
+    --harness) HARNESS="${2:-}"; shift 2 ;;
+    --tier) TIER="${2:-}"; shift 2 ;;
+    --timeout) TIMEOUT="${2:-}"; shift 2 ;;
+    --max-lines) MAX_LINES="${2:-}"; shift 2 ;;
+    -h|--help) usage ;;
+    *) die 2 "unknown argument '$1' (see --help)" ;;
+  esac
+done
+
+# A delegated session must not delegate again: it would hide work two levels
+# down and can loop between harnesses.
+[ "${AI_DELEGATE_DEPTH:-0}" -ge 1 ] && die 4 "already inside a delegated session; do the work yourself or report back"
+
+# shellcheck disable=SC1090
+[ -f "$ENV_FILE" ] && . "$ENV_FILE"
+
+case "$ROLE" in
+  delegate) : "${HARNESS:=${AI_DELEGATE_HARNESS:-self}}"; : "${TIER:=${AI_DELEGATE_TIER:-NORMAL}}" ;;
+  review)   : "${HARNESS:=${AI_REVIEW_HARNESS:-self}}";   : "${TIER:=${AI_REVIEW_TIER:-GENIUS}}" ;;
+  visual)   : "${HARNESS:=${AI_VISUAL_HARNESS:-self}}";   : "${TIER:=${AI_VISUAL_TIER:-VISION}}" ;;
+  *) die 2 "unknown role '$ROLE' (delegate, review, visual)" ;;
+esac
+TIER=$(printf '%s' "$TIER" | tr '[:lower:]' '[:upper:]')
+
+case "$HARNESS" in
+  self) die 3 "role '$ROLE' is set to self: use your own subagent for it" ;;
+  opencode|claude) ;;
+  *) die 2 "unknown harness '$HARNESS' (self, opencode, claude)" ;;
+esac
+case "$TIER" in
+  GENIUS|SMART|NORMAL|CHEAP|APPLIER|VISION) ;;
+  *) die 2 "unknown tier '$TIER' (GENIUS, SMART, NORMAL, CHEAP, APPLIER, VISION)" ;;
+esac
+
+if [ "$HARNESS" = "opencode" ]; then model_var="OC_MODEL_$TIER"; else model_var="CC_MODEL_$TIER"; fi
+MODEL="${!model_var:-}"
+
+if [ -n "$BRIEF_FILE" ]; then
+  [ -r "$BRIEF_FILE" ] || die 2 "cannot read brief '$BRIEF_FILE'"
+  BRIEF=$(cat "$BRIEF_FILE")
+else
+  [ -t 0 ] && die 2 "no brief: pass --brief FILE or pipe it on stdin"
+  BRIEF=$(cat)
+fi
+[ -n "${BRIEF//[[:space:]]/}" ] || die 2 "the brief is empty"
+
+case "$ROLE" in
+  delegate) role_rules="You may read, run commands and edit files as the brief asks. Stay inside the scope the brief gives; if the task turns out bigger or different, stop and report instead of improvising." ;;
+  review)   role_rules="READ-ONLY: do not edit, create or delete any file and run nothing that changes state. Review what the brief points at with fresh eyes. Report concrete defects with file:line and the evidence (a command output, a line of code), most severe first; say plainly when you found nothing." ;;
+  visual)   role_rules="READ-ONLY: do not edit any file. Open the screenshots or pages the brief names and judge what is actually visible: layout, legibility, alignment, contrast, broken or missing elements, interaction problems. Name each problem with where it is and a concrete fix. If you cannot see an image, say so instead of describing it." ;;
+esac
+
+PROMPT="You are a delegated worker. Another AI session (the orchestrator) sent you one task. You start with no history: everything you need is in the brief or in the files it names. Nobody will answer questions, so make the reasonable choice and note it.
+
+$role_rules
+
+Never commit, push or delete files outside the task. Keep the git rules you were given.
+
+End your answer with this block, and nothing after it. Keep it under $MAX_LINES lines; the orchestrator reads only this:
+
+## REPORT
+STATUS: done | partial | blocked
+SUMMARY: what you found or did, in a few sentences
+FILES: paths you read that matter, or changed (one per line, file:line where useful)
+EVIDENCE: commands you ran and their decisive output, or the code lines that prove each claim
+QUESTIONS: what the orchestrator must decide, or none
+
+----- BRIEF -----
+$BRIEF"
+
+mkdir -p "$LOG_DIR"
+LOG="$LOG_DIR/$(date +%Y%m%d-%H%M%S)-$ROLE-$HARNESS-$$.log"
+
+# Inside the target container: OpenCode 2 needs --auto (approve what the config
+# does not deny) and --standalone (own server, clean exit); Claude Code runs
+# headless with its user-level settings, so the git-policy hook still applies
+# (never --bare). Review and visual roles take Claude's edit tools away.
+q_model=$(printf '%q' "$MODEL")
+case "$HARNESS" in
+  opencode)
+    target_host="opencode"
+    cmd="opencode run --standalone --auto${MODEL:+ --model $q_model}" ;;
+  claude)
+    target_host="claude-code"
+    cmd="claude -p${MODEL:+ --model $q_model} --permission-mode bypassPermissions"
+    [ "$ROLE" != "delegate" ] && cmd="$cmd --disallowedTools Edit,Write,NotebookEdit" ;;
+esac
+cmd="AI_DELEGATE_DEPTH=1 $cmd"
+
+# Same harness as this container: run it here (a fresh session, empty
+# context). Otherwise go over SSH: the target's ForceCommand starts in the
+# shared project root, so paths in the brief mean the same on both sides.
+if [ "$(hostname)" = "$target_host" ]; then
+  runner=(bash -c "cd /var/www/html 2>/dev/null; $cmd")
+else
+  ssh -o ConnectTimeout=5 -o BatchMode=yes "$target_host" true >/dev/null 2>&1 \
+    || die 5 "cannot reach '$target_host' over SSH: is that add-on installed and running? Use your own subagent instead"
+  runner=(ssh -o BatchMode=yes "$target_host" "$cmd")
+fi
+
+{
+  echo "# ai-delegate role=$ROLE harness=$HARNESS tier=$TIER model=${MODEL:-<harness default>} started=$(date -Is)"
+  echo
+} > "$LOG"
+
+rc=0
+printf '%s\n' "$PROMPT" | timeout "$TIMEOUT" "${runner[@]}" >> "$LOG" 2>&1 || rc=$?
+
+# Print only the report: from the last "## REPORT" line to the end, capped.
+report=$(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$LOG" | awk '/^#* *REPORT *$/ { buf=""; found=1 } found { buf = buf $0 "\n" } END { printf "%s", buf }')
+echo "harness=$HARNESS model=${MODEL:-<default>} role=$ROLE exit=$rc log=$LOG"
+if [ -n "$report" ]; then
+  printf '%s\n' "$report" | head -n "$MAX_LINES"
+  n=$(printf '%s\n' "$report" | wc -l)
+  [ "$n" -gt "$MAX_LINES" ] && echo "[report cut at $MAX_LINES of $n lines: see the log]"
+else
+  echo "WARNING: no REPORT block in the output; last lines follow. Treat the result as unverified."
+  tail -n 20 "$LOG"
+fi
+
+[ "$rc" -eq 124 ] && { echo "ai-delegate: timed out after ${TIMEOUT}s" >&2; exit 1; }
+[ "$rc" -ne 0 ] && exit 1
+exit 0

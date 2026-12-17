@@ -284,6 +284,53 @@ The flags are enforced in **both tools**, not just documented in prompts:
 The **git-workflow** rule shipped to each tool is generated from that tool's
 resolved flags, so the prompt text always matches what is technically allowed.
 
+## Cross-Harness Delegation
+
+The same `.env.agents` cascade sets which harness serves three roles of the
+`ai-delegate` command. The main conversation uses that command to hand one task to
+another harness, or to a fresh session of its own, and gets back only a short report.
+
+```bash
+# .ddev/.env.agents (this project) or ~/.ddev/agents-sync/.env.agents (all projects)
+AI_DELEGATE_HARNESS=opencode   # routine work: explore and summarise, apply a written plan
+AI_DELEGATE_TIER=NORMAL
+AI_REVIEW_HARNESS=claude       # independent read-only review, empty context
+AI_REVIEW_TIER=GENIUS
+AI_VISUAL_HARNESS=claude       # second opinion on screenshots (tier must accept images)
+AI_VISUAL_TIER=VISION
+```
+
+Harness values are `self` (the default: no cross-harness delegation), `opencode` and
+`claude`. An unknown value falls back to `self` with a warning in the sync log. Each
+tier resolves through the target harness's `OC_MODEL_*` or `CC_MODEL_*` table.
+
+On every sync this add-on writes `/agents-data/delegation.env` and
+`/agents-data/bin/ai-delegate` into both data volumes. The ddev-claude-code and
+ddev-opencode containers put the command on their `PATH`, and each reaches the other
+over the project's SSH key. The target add-on must be installed for its harness to be
+reachable.
+
+```bash
+ai-delegate --role delegate|review|visual --brief brief.md [--tier T] [--timeout S] [--max-lines N]
+```
+
+- It prints a header line with the harness, model, exit code and log path, then the
+  `## REPORT` block (STATUS, SUMMARY, FILES, EVIDENCE, QUESTIONS).
+- The full transcript stays in `/tmp/ai-delegate/`.
+- The `review` and `visual` roles are read-only: Claude Code loses its edit tools, and
+  OpenCode gets the instruction.
+- A delegated session cannot delegate again.
+- Exit codes:
+
+  | Code | Meaning |
+  |---|---|
+  | 0 | ok |
+  | 1 | failed or timed out |
+  | 2 | usage error |
+  | 3 | role set to `self` |
+  | 4 | nested delegation |
+  | 5 | target unreachable |
+
 ## Commands
 
 ### `ddev agents-update`
