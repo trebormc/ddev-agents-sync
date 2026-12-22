@@ -113,6 +113,10 @@ teardown() {
   assert_success
   run ddev exec -s agents-sync bash -c 'echo brief | AI_DELEGATE_ENV=/agents-claude/delegation.env /agents-claude/bin/ai-delegate --role review'
   assert_failure 3
+  # The timeout must be whole seconds: it is passed to `timeout` in the target too.
+  run ddev exec -s agents-sync bash -c 'echo brief | AI_DELEGATE_ENV=/agents-claude/delegation.env /agents-claude/bin/ai-delegate --role review --harness opencode --timeout 5m'
+  assert_failure 2
+  assert_output --partial "whole number of seconds"
 
   # Codex gets its own translated set: AGENTS.md with the rules, TOML agent
   # roles, and a git hook that blocks with exit 2 and the reason on stderr.

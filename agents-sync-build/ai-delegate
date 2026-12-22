@@ -151,7 +151,15 @@ case "$HARNESS" in
     target_host="codex"
     cmd="codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check${MODEL:+ --model $q_model} -" ;;
 esac
-cmd="AI_DELEGATE_DEPTH=1 $cmd"
+case "$TIMEOUT" in
+  ''|*[!0-9]*) die 2 "--timeout must be a whole number of seconds, got '$TIMEOUT'" ;;
+esac
+# The limit is enforced inside the target container too. Over SSH without a
+# tty, a local `timeout` kills only the ssh client: the remote harness gets no
+# signal and keeps editing files after ai-delegate has returned 124. The remote
+# `timeout` signals the harness's whole process group; the local one, a minute
+# later, only catches a hung connection.
+cmd="AI_DELEGATE_DEPTH=1 timeout -k 30 $TIMEOUT $cmd"
 
 # Same harness as this container: run it here (a fresh session, empty
 # context). Otherwise go over SSH: the target's ForceCommand starts in the
@@ -170,7 +178,7 @@ fi
 } > "$LOG"
 
 rc=0
-printf '%s\n' "$PROMPT" | timeout "$TIMEOUT" "${runner[@]}" >> "$LOG" 2>&1 || rc=$?
+printf '%s\n' "$PROMPT" | timeout -k 10 "$((TIMEOUT + 60))" "${runner[@]}" >> "$LOG" 2>&1 || rc=$?
 
 # Print only the report: from the last "## REPORT" line to the end, capped.
 report=$(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$LOG" | awk '/^#* *REPORT *$/ { buf=""; found=1 } found { buf = buf $0 "\n" } END { printf "%s", buf }')
